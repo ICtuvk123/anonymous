@@ -1,0 +1,408 @@
+r"""
+Integration models
+"""
+
+import os
+from pathlib import Path
+from typing import Mapping, Optional
+
+import dill
+import networkx as nx
+import numpy as np
+import pandas as pd
+from anndata import AnnData
+
+from ..data import estimate_alignment_support, estimate_balancing_weight
+from ..typehint import Kws
+from ..utils import config, logged
+from .base import Model
+from .dx import integration_consistency
+from .nn import autodevice
+from .scclue import SCCLUEModel
+from .scglue import DisentangledSCGLUEModel, PairedSCGLUEModel, SCGLUEModel
+
+SAPGModel = DisentangledSCGLUEModel
+
+
+@logged
+def configure_dataset(
+    adata: AnnData,
+    prob_model: str,
+    use_highly_variable: bool = True,
+    use_layer: Optional[str] = None,
+    use_rep: Optional[str] = None,
+    use_batch: Optional[str] = None,
+    use_cell_type: Optional[str] = None,
+    use_dsc_weight: Optional[str] = None,
+    use_obs_names: bool = False,
+    nan_sparse: bool = False,
+) -> None:
+    r"""
+    Configure dataset for model training
+
+    Parameters
+    ----------
+    adata
+        Dataset to be configured
+    prob_model
+        Probabilistic generative model used by the decoder,
+        must be one of ``{"Normal", "ZIN", "ZILN", "NB", "ZINB", "Beta"}``.
+    use_highly_variable
+        Whether to use highly variable features
+    use_layer
+        Data layer to use (key in ``adata.layers``)
+    use_rep
+        Data representation to use as the first encoder transformation
+        (key in ``adata.obsm``)
+    use_batch
+        Data batch to use (key in ``adata.obs``)
+    use_cell_type
+        Data cell type to use (key in ``adata.obs``)
+    use_dsc_weight
+        Discriminator sample weight to use (key in ``adata.obs``)
+    use_obs_names
+        Whether to use ``obs_names`` to mark paired cells across
+        different datasets
+    nan_sparse
+        Whether missing entries in sparse matrix indicate nan
+
+    Note
+    -----
+    The ``use_rep`` option applies to encoder inputs, but not the decoders,
+    which are always fitted on data in the original space.
+    """
+    if config.ANNDATA_KEY in adata.uns:
+        configure_dataset.logger.warning(
+            "`configure_dataset` has already been called. "
+            "Previous configuration will be overwritten!"
+        )
+    data_config = {}
+    data_config["prob_model"] = prob_model
+    if use_highly_variable:
+        if "highly_variable" not in adata.var:
+            raise ValueError("Please mark highly variable features first!")
+        data_config["use_highly_variable"] = True
+        data_config["features"] = (
+            adata.var.query("highly_variable").index.to_numpy().tolist()
+        )
+    else:
+        data_config["use_highly_variable"] = False
+        data_config["features"] = adata.var_names.to_numpy().tolist()
+    if use_layer:
+        if use_layer not in adata.layers:
+            raise ValueError("Invalid `use_layer`!")
+        data_config["use_layer"] = use_layer
+    else:
+        data_config["use_layer"] = None
+    if use_rep:
+        if use_rep not in adata.obsm:
+            raise ValueError("Invalid `use_rep`!")
+        data_config["use_rep"] = use_rep
+        data_config["rep_dim"] = adata.obsm[use_rep].shape[1]
+    else:
+        data_config["use_rep"] = None
+        data_config["rep_dim"] = None
+    if use_batch:
+        if use_batch not in adata.obs:
+            raise ValueError("Invalid `use_batch`!")
+        data_config["use_batch"] = use_batch
+        batch_series = adata.obs[use_batch]
+        if pd.api.types.is_categorical_dtype(batch_series):
+            batches = pd.Index(batch_series.cat.categories)
+        else:
+            batches = pd.Index(batch_series).dropna().drop_duplicates()
+        data_config["batches"] = batches.sort_values().to_numpy()
+    else:
+        data_config["use_batch"] = None
+        data_config["batches"] = None
+    if use_cell_type:
+        if use_cell_type not in adata.obs:
+            raise ValueError("Invalid `use_cell_type`!")
+        data_config["use_cell_type"] = use_cell_type
+        data_config["cell_types"] = (
+            pd.Index(adata.obs[use_cell_type])
+            .dropna()
+            .drop_duplicates()
+            .sort_values()
+            .to_numpy()
+        )  # AnnData does not support saving pd.Index in uns
+    else:
+        data_config["use_cell_type"] = None
+        data_config["cell_types"] = None
+    if use_dsc_weight:
+        if use_dsc_weight not in adata.obs:
+            raise ValueError("Invalid `use_dsc_weight`!")
+        data_config["use_dsc_weight"] = use_dsc_weight
+    else:
+        data_config["use_dsc_weight"] = None
+    data_config["use_obs_names"] = use_obs_names
+    data_config["nan_sparse"] = nan_sparse
+    adata.uns[config.ANNDATA_KEY] = data_config
+
+
+def load_model(fname: os.PathLike) -> Model:
+    r"""
+    Load model from file
+
+    Parameters
+    ----------
+    fname
+        Specifies path to the file
+
+    Returns
+    -------
+    model
+        Loaded model
+    """
+    fname = Path(fname)
+    with fname.open("rb") as f:
+        model = dill.load(f)
+    model.upgrade()  # pylint: disable=no-member
+    model.net.device = autodevice()  # pylint: disable=no-member
+    return model
+
+
+def _shared_observed_batches_match(adatas: Mapping[str, AnnData], use_batch: Optional[str]) -> bool:
+    if not use_batch:
+        return False
+    observed_sets = []
+    for adata in adatas.values():
+        if use_batch not in adata.obs:
+            return False
+        observed = pd.Index(adata.obs[use_batch].dropna().astype(str).unique()).sort_values()
+        observed_sets.append(tuple(observed))
+    return len(set(observed_sets)) == 1
+
+
+def _refine_guidance_graph(
+    graph: nx.Graph,
+    vertices: pd.Index,
+    feature_embedding: np.ndarray,
+    alpha: float = 0.5,
+    gamma: float = 4.0,
+    min_weight: float = 0.05,
+) -> int:
+    alpha = float(np.clip(alpha, 0.0, 1.0))
+    gamma = float(max(gamma, 1e-6))
+    min_weight = float(np.clip(min_weight, 1e-6, 1.0))
+
+    indexer = {v: i for i, v in enumerate(vertices)}
+    feat = np.asarray(feature_embedding, dtype=np.float32)
+    norms = np.linalg.norm(feat, axis=1, keepdims=True)
+    norms = np.clip(norms, 1e-8, None)
+    feat = feat / norms
+
+    if isinstance(graph, (nx.MultiGraph, nx.MultiDiGraph)):
+        edge_iter = graph.edges(keys=True, data=True)
+    else:
+        edge_iter = ((u, v, None, data) for u, v, data in graph.edges(data=True))
+
+    updated = 0
+    for u, v, key, data in edge_iter:
+        if u == v:
+            continue
+        iu = indexer.get(u)
+        iv = indexer.get(v)
+        if iu is None or iv is None:
+            continue
+
+        sign = float(data.get("sign", 1))
+        sign = 1.0 if sign >= 0 else -1.0
+        old_weight = float(data.get("weight", 1.0))
+        old_weight = float(np.clip(old_weight, min_weight, 1.0))
+
+        sim = float(np.clip(np.dot(feat[iu], feat[iv]), -1.0, 1.0))
+        evidence = sign * sim
+        credibility = 1.0 / (1.0 + np.exp(-gamma * evidence))
+        refined_weight = alpha * old_weight + (1.0 - alpha) * credibility
+        refined_weight = float(np.clip(refined_weight, min_weight, 1.0))
+
+        if key is None:
+            graph[u][v]["weight"] = refined_weight
+        else:
+            graph[u][v][key]["weight"] = refined_weight
+        updated += 1
+    return updated
+
+
+@logged
+def fit_SCGLUE(
+    adatas: Mapping[str, AnnData],
+    graph: nx.Graph,
+    model: type = SCGLUEModel,
+    skip_balance: bool = False,
+    init_kws: Kws = None,
+    compile_kws: Kws = None,
+    fit_kws: Kws = None,
+    balance_kws: Kws = None,
+    align_support_kws: Kws = None,
+    graph_refine_kws: Kws = None,
+) -> SCGLUEModel:
+    r"""
+    Fit GLUE model to integrate single-cell multi-omics data
+
+    Parameters
+    ----------
+    adatas
+        Single-cell datasets (indexed by modality name)
+    graph
+        Guidance graph
+    model
+        Model class, must be one of
+        {:class:`scglue.models.scglue.SCGLUEModel`,
+        :class:`scglue.models.scglue.PairedSCGLUEModel`,
+        :class:`scglue.models.scglue.DisentangledSCGLUEModel`}
+    skip_balance
+        Skip the balancing step and use equal weight for all cells
+    init_kws
+        Model initialization keyword arguments
+        (see the constructor of the ``model`` class,
+        :class:`scglue.models.scglue.SCGLUEModel`,
+        :class:`scglue.models.scglue.PairedSCGLUEModel`
+        or :class:`scglue.models.scglue.DisentangledSCGLUEModel`)
+    compile_kws
+        Model compile keyword arguments
+        (see the ``compile`` method of the ``model`` class,
+        :meth:`scglue.models.scglue.SCGLUEModel.compile`,
+        :meth:`scglue.models.scglue.PairedSCGLUEModel.compile`
+        or :meth:`scglue.models.scglue.DisentangledSCGLUEModel.compile`)
+    fit_kws
+        Model fitting keyword arguments
+        (see :meth:`scglue.models.scglue.SCGLUEModel.fit`)
+    balance_kws
+        Balancing weight estimation keyword arguments
+        (see :func:`scglue.data.estimate_balancing_weight`)
+    align_support_kws
+        Unsupported-cell support estimation keyword arguments
+        (see :func:`scglue.data.estimate_alignment_support`).
+        When specified, the estimated alignment weight is multiplied with
+        the balancing weight (if present) and used as discriminator weight
+        during fine-tuning.
+    graph_refine_kws
+        Optional graph refinement keyword arguments.
+        If provided, guidance edge weights are refined after pretraining
+        using graph embedding evidence before fine-tuning.
+
+    Returns
+    -------
+    model
+        Fitted model object
+    """
+    init_kws = init_kws or {}
+    compile_kws = compile_kws or {}
+    fit_kws = fit_kws or {}
+    balance_kws = balance_kws or {}
+    align_support_kws = align_support_kws or {}
+    graph_refine_kws = graph_refine_kws or {}
+    if "random_state" not in balance_kws and "random_seed" in init_kws:
+        balance_kws["random_state"] = init_kws["random_seed"]
+    if (
+        align_support_kws
+        and "random_state" not in align_support_kws
+        and "random_seed" in init_kws
+    ):
+        align_support_kws["random_state"] = init_kws["random_seed"]
+
+    fit_SCGLUE.logger.info("Pretraining SCGLUE model...")
+    pretrain_init_kws = init_kws.copy()
+    pretrain_init_kws.update({"shared_batches": False})
+    pretrain_fit_kws = fit_kws.copy()
+    pretrain_fit_kws.update({"align_burnin": np.inf, "safe_burnin": False})
+    if "directory" in pretrain_fit_kws:
+        pretrain_fit_kws["directory"] = os.path.join(
+            pretrain_fit_kws["directory"], "pretrain"
+        )
+
+    pretrain = model(adatas, sorted(graph.nodes), **pretrain_init_kws)
+    pretrain.compile(**compile_kws)
+    pretrain.fit(adatas, graph, **pretrain_fit_kws)
+    if "directory" in pretrain_fit_kws:
+        pretrain.save(os.path.join(pretrain_fit_kws["directory"], "pretrain.dill"))
+
+    if graph_refine_kws:
+        fit_SCGLUE.logger.info("Refining guidance graph with pretrain feature embeddings...")
+        refined = _refine_guidance_graph(
+            graph,
+            pretrain.vertices,
+            pretrain.encode_graph(graph),
+            **graph_refine_kws,
+        )
+        fit_SCGLUE.logger.info("Refined %d guidance edges.", refined)
+
+    support_enabled = bool(align_support_kws)
+    if not skip_balance or support_enabled:
+        for k, adata in adatas.items():
+            adata.obsm[f"X_{config.TMP_PREFIX}"] = pretrain.encode_data(k, adata)
+        if init_kws.get("shared_batches"):
+            use_batch = set(
+                adata.uns[config.ANNDATA_KEY]["use_batch"] for adata in adatas.values()
+            )
+            use_batch = use_batch.pop() if len(use_batch) == 1 else None
+            if use_batch and not _shared_observed_batches_match(adatas, use_batch):
+                fit_SCGLUE.logger.warning(
+                    "Observed batch sets do not fully match across modalities; "
+                    "falling back to global balancing/support estimation."
+                )
+                use_batch = None
+        else:
+            use_batch = None
+        if not skip_balance:
+            fit_SCGLUE.logger.info("Estimating balancing weight...")
+            estimate_balancing_weight(
+                *adatas.values(),
+                use_rep=f"X_{config.TMP_PREFIX}",
+                use_batch=use_batch,
+                key_added="balancing_weight",
+                **balance_kws,
+            )
+        if support_enabled:
+            fit_SCGLUE.logger.info("Estimating unsupported-cell alignment weight...")
+            estimate_alignment_support(
+                *adatas.values(),
+                use_rep=f"X_{config.TMP_PREFIX}",
+                use_batch=use_batch,
+                **align_support_kws,
+            )
+        for adata in adatas.values():
+            if not skip_balance and support_enabled:
+                combined = (
+                    adata.obs["balancing_weight"].to_numpy()
+                    * adata.obs[
+                        align_support_kws.get("weight_key", "unsupported_align_weight")
+                    ].to_numpy()
+                )
+                combined_sum = combined.sum()
+                if combined_sum > 0:
+                    combined /= combined_sum / combined.size
+                else:
+                    combined[:] = 1.0
+                combined = np.where(np.isfinite(combined), combined, 1.0)
+                adata.obs["combined_dsc_weight"] = combined
+                adata.uns[config.ANNDATA_KEY]["use_dsc_weight"] = "combined_dsc_weight"
+            elif not skip_balance:
+                adata.uns[config.ANNDATA_KEY]["use_dsc_weight"] = "balancing_weight"
+            elif support_enabled:
+                adata.uns[config.ANNDATA_KEY]["use_dsc_weight"] = align_support_kws.get(
+                    "weight_key", "unsupported_align_weight"
+                )
+            del adata.obsm[f"X_{config.TMP_PREFIX}"]
+
+    fit_SCGLUE.logger.info("Fine-tuning SCGLUE model...")
+    finetune_fit_kws = fit_kws.copy()
+    if "directory" in finetune_fit_kws:
+        finetune_fit_kws["directory"] = os.path.join(
+            finetune_fit_kws["directory"], "fine-tune"
+        )
+
+    finetune = model(adatas, sorted(graph.nodes), **init_kws)
+    finetune.adopt_pretrained_model(pretrain)
+    finetune.compile(**compile_kws)
+    fit_SCGLUE.logger.debug(
+        "Increasing random seed by 1 to prevent identical data order..."
+    )
+    finetune.random_seed += 1
+    finetune.fit(adatas, graph, **finetune_fit_kws)
+    if "directory" in finetune_fit_kws:
+        finetune.save(os.path.join(finetune_fit_kws["directory"], "fine-tune.dill"))
+
+    return finetune

@@ -1,0 +1,1383 @@
+r"""
+Auxiliary functions for :class:`anndata.AnnData` objects
+that are not covered in :mod:`scanpy`.
+"""
+
+import os
+import time
+from collections import defaultdict
+from itertools import chain
+from typing import Callable, List, Mapping, Optional
+
+import anndata as ad
+import networkx as nx
+import numpy as np
+import pandas as pd
+import scanpy as sc
+import scipy.sparse
+import scipy.stats
+import sklearn.cluster
+import sklearn.linear_model
+import sklearn.neighbors
+import sklearn.preprocessing
+import sklearn.utils.extmath
+from anndata import AnnData
+from networkx.algorithms.bipartite import biadjacency_matrix
+from sklearn.decomposition import TruncatedSVD
+from sklearn.preprocessing import MultiLabelBinarizer, normalize
+from sklearn.utils.validation import check_is_fitted
+from sparse import COO
+from tqdm.auto import tqdm
+
+from . import genomics, num
+from .typehint import Kws
+from .utils import logged
+
+
+def count_prep(adata: AnnData) -> None:
+    r"""
+    Standard preprocessing of count-based dataset with
+    total count normalization and log-transformation
+
+    Parameters
+    ----------
+    adata
+        Dataset to be preprocessed
+    """
+    sc.pp.normalize_total(adata)
+    sc.pp.log1p(adata)
+
+
+@logged
+def calc_hypo_score(
+    adata: AnnData, mc_layer: str = "mc", cov_layer: str = "cov", chunk_size: int = 1000
+) -> None:
+    r"""
+    Calculates the hypo-methylation score as X based on methylated counts and
+    total coverage stored in separate layers
+
+    Parameters
+    ----------
+    adata
+        Input AnnData object
+    mc_layer
+        Layer storing methylated counts
+    cov_layer
+        Layer storing total coverage
+    chunk_size
+        Number of cells to include per chunk
+    """
+    if adata.X is not None:
+        calc_hypo_score.logger.warning("Current X will be overwritten!")
+
+    calc_hypo_score.logger.info("Ensuring CSR format...")
+    mc = adata.layers[mc_layer].tocsr()
+    cov = adata.layers[cov_layer].tocsr()
+
+    calc_hypo_score.logger.info("Computing denominator...")
+    denom = cov.astype(np.float32)
+    denom.data = 1 / denom.data
+
+    calc_hypo_score.logger.info("Normalizing in chunks...")
+    chunks = []
+    for start in tqdm(range(0, denom.shape[0], chunk_size)):
+        end = start + chunk_size
+        chunk = denom[start:end].multiply(mc[start:end].toarray())
+        chunk_max = chunk.data.max()
+        if chunk_max > 1:
+            if chunk_max > 1.001:  # Unlikely rounding error
+                calc_hypo_score.logger.warning(f"Clipping mc > cov at {start}:{end}")
+            chunk.data = chunk.data.clip(0, 1)
+        chunk.data = 1 - chunk.data
+        chunks.append(chunk)
+
+    calc_hypo_score.logger.info("Stacking chunks...")
+    adata.X = scipy.sparse.vstack(chunks).tocsr()
+
+
+def lsi(
+    adata: AnnData,
+    n_components: int = 20,
+    use_highly_variable: Optional[bool] = None,
+    **kwargs,
+) -> None:
+    r"""
+    LSI analysis (following the Seurat v3 approach)
+
+    Parameters
+    ----------
+    adata
+        Input dataset
+    n_components
+        Number of dimensions to use
+    use_highly_variable
+        Whether to use highly variable features only, stored in
+        ``adata.var['highly_variable']``. By default uses them if they
+        have been determined beforehand.
+    **kwargs
+        Additional keyword arguments are passed to
+        :func:`sklearn.utils.extmath.randomized_svd`
+    """
+    if "random_state" not in kwargs:
+        kwargs["random_state"] = 0  # Keep deterministic as the default behavior
+    if use_highly_variable is None:
+        use_highly_variable = "highly_variable" in adata.var
+    adata_use = adata[:, adata.var["highly_variable"]] if use_highly_variable else adata
+    X = num.tfidf(adata_use.X)
+    X_norm = normalize(X, norm="l1")
+    X_norm = np.log1p(X_norm * 1e4)
+    X_lsi = sklearn.utils.extmath.randomized_svd(X_norm, n_components, **kwargs)[0]
+    X_lsi -= X_lsi.mean(axis=1, keepdims=True)
+    X_lsi /= X_lsi.std(axis=1, ddof=1, keepdims=True)
+    adata.obsm["X_lsi"] = X_lsi
+
+
+class AllCoolsLSI:
+    def __init__(
+        self,
+        scale_factor=100000,
+        n_components=100,
+        algorithm="arpack",
+        random_state=0,
+        n_iter=5,
+        idf=None,
+        model=None,
+    ):
+        self.scale_factor = scale_factor
+        if idf is not None:
+            self.idf = idf.copy()
+        else:
+            self.idf = None
+        if model is not None:
+            self.model = model
+        else:
+            self.model = TruncatedSVD(
+                n_components=n_components,
+                n_iter=n_iter,
+                algorithm=algorithm,
+                random_state=random_state,
+            )
+        self.random_state = random_state
+        self.fitted = False
+
+    def _downsample_data(self, data, downsample):
+        np.random.seed(self.random_state)
+        if downsample is not None and downsample < data.shape[0]:
+            use_row_idx = np.sort(
+                np.random.choice(np.arange(0, data.shape[0]), downsample, replace=False)
+            )
+            data = scipy.sparse.csr_matrix(data[use_row_idx, :])
+        return data
+
+    @staticmethod
+    def _get_data(data):
+        if isinstance(data, AnnData):
+            data = data.X
+        return data
+
+    def fit(self, data, downsample=None, verbose=False):
+        data = self._get_data(data)
+        data = self._downsample_data(data, downsample)
+        if verbose:
+            print("start tf idf")
+            start = time.time()
+        tf, idf = num.tfidf(data, flavor="allcools", scale_factor=self.scale_factor)
+        if self.idf is not None:
+            idf = self.idf.copy()
+        if verbose:
+            print("finish tf idf", time.time() - start)
+            start = time.time()
+        self.idf = idf.copy()
+        n_rows, n_cols = tf.shape
+        self.model.n_components = min(n_rows - 1, n_cols - 1, self.model.n_components)
+        self.model.fit(tf)
+        if verbose:
+            print("finish svd", time.time() - start)
+        self.fitted = True
+        return self
+
+    def fit_transform(
+        self, data, downsample=None, obsm_name="X_lsi", verbose=False, normalize=True
+    ):
+        _data = self._get_data(data)
+        _data = self._downsample_data(_data, downsample)
+        start = time.time()
+        if verbose:
+            print("start tf idf")
+        tf, idf = num.tfidf(_data, flavor="allcools", scale_factor=self.scale_factor)
+        if self.idf is not None:
+            idf = self.idf.copy()
+        if verbose:
+            print("finish tf idf", time.time() - start)
+            start = time.time()
+        self.idf = idf.copy()
+        n_rows, n_cols = tf.shape
+        self.model.n_components = min(n_rows - 1, n_cols - 1, self.model.n_components)
+        tf_reduce = self.model.fit_transform(tf)
+        self.fitted = True
+        if normalize:
+            tf_reduce = tf_reduce / self.model.singular_values_
+        if verbose:
+            print("finish svd", time.time() - start)
+        if isinstance(data, AnnData):
+            data.obsm[obsm_name] = tf_reduce
+        else:
+            return tf_reduce
+
+    def transform(
+        self, data, chunk_size=50000, obsm_name="X_lsi", verbose=False, normalize=True
+    ):
+        _data = self._get_data(data)
+
+        check_is_fitted(self.model)
+        tf_reduce = []
+        if verbose:
+            chunks = tqdm(np.arange(0, _data.shape[0], chunk_size))
+        else:
+            chunks = np.arange(0, _data.shape[0], chunk_size)
+        for chunk_start in chunks:
+            tf, _ = num.tfidf(
+                _data[chunk_start : (chunk_start + chunk_size)],
+                flavor="allcools",
+                scale_factor=self.scale_factor,
+                idf=self.idf,
+            )
+            tf_reduce.append(self.model.transform(tf))
+
+        tf_reduce = np.concatenate(tf_reduce, axis=0)
+
+        if normalize:
+            tf_reduce = tf_reduce / self.model.singular_values_
+
+        if isinstance(data, AnnData):
+            data.obsm[obsm_name] = tf_reduce
+        else:
+            return tf_reduce
+
+
+@logged
+def get_gene_annotation(
+    adata: AnnData,
+    var_by: str = None,
+    gtf: os.PathLike = None,
+    gtf_by: str = None,
+    by_func: Optional[Callable] = None,
+) -> None:
+    r"""
+    Get genomic annotation of genes by joining with a GTF file.
+
+    Parameters
+    ----------
+    adata
+        Input dataset
+    var_by
+        Specify a column in ``adata.var`` used to merge with GTF attributes,
+        otherwise ``adata.var_names`` is used by default.
+    gtf
+        Path to the GTF file
+    gtf_by
+        Specify a field in the GTF attributes used to merge with ``adata.var``,
+        e.g. "gene_id", "gene_name".
+    by_func
+        Specify an element-wise function used to transform merging fields,
+        e.g. removing suffix in gene IDs.
+
+    Note
+    ----
+    The genomic locations are converted to 0-based as specified
+    in bed format rather than 1-based as specified in GTF format.
+    """
+    if gtf is None:
+        raise ValueError("Missing required argument `gtf`!")
+    if gtf_by is None:
+        raise ValueError("Missing required argument `gtf_by`!")
+    var_by = adata.var_names if var_by is None else adata.var[var_by]
+    gtf = genomics.read_gtf(gtf).query("feature == 'gene'").split_attribute()
+    if by_func:
+        by_func = np.vectorize(by_func)
+        var_by = by_func(var_by)
+        gtf[gtf_by] = by_func(gtf[gtf_by])  # Safe inplace modification
+    gtf = gtf.sort_values("seqname").drop_duplicates(
+        subset=[gtf_by], keep="last"
+    )  # Typically, scaffolds come first, chromosomes come last
+    merge_df = (
+        pd.concat(
+            [
+                pd.DataFrame(gtf.to_bed(name=gtf_by)),
+                pd.DataFrame(gtf).drop(
+                    columns=genomics.Gtf.COLUMNS
+                ),  # Only use the splitted attributes
+            ],
+            axis=1,
+        )
+        .set_index(gtf_by)
+        .reindex(var_by)
+        .set_index(adata.var.index)
+    )
+    adata.var = adata.var.assign(**merge_df)
+
+
+def aggregate_obs(
+    adata: AnnData,
+    by: str,
+    X_agg: Optional[str] = "sum",
+    obs_agg: Optional[Mapping[str, str]] = None,
+    obsm_agg: Optional[Mapping[str, str]] = None,
+    layers_agg: Optional[Mapping[str, str]] = None,
+    separator: str = ",",
+    nan_sparse: bool = False,
+) -> AnnData:
+    r"""
+    Aggregate obs in a given dataset by certain categories
+
+    Parameters
+    ----------
+    adata
+        Dataset to be aggregated
+    by
+        Specify a column in ``adata.obs`` used for aggregation,
+        must be discrete.
+    X_agg
+        Aggregation function for ``adata.X``, must be one of
+        ``{"sum", "mean", ``None``}``. Setting to ``None`` discards
+        the ``adata.X`` matrix.
+    obs_agg
+        Aggregation methods for ``adata.obs``, indexed by obs columns,
+        must be one of ``{"sum", "mean", "majority"}``, where ``"sum"``
+        and ``"mean"`` are for continuous data, and ``"majority"`` is for
+        discrete data. Fields not specified will be discarded.
+    obsm_agg
+        Aggregation methods for ``adata.obsm``, indexed by obsm keys,
+        must be one of ``{"sum", "mean"}``. Fields not specified will be
+        discarded.
+    layers_agg
+        Aggregation methods for ``adata.layers``, indexed by layer keys,
+        must be one of ``{"sum", "mean"}``. Fields not specified will be
+        discarded.
+    separator
+        Separator between multiple values in the groupby column
+    nan_sparse
+        Whether missing entries in sparse matrix indicate nan
+
+    Returns
+    -------
+    aggregated
+        Aggregated dataset
+    """
+    obs_agg = obs_agg or {}
+    obsm_agg = obsm_agg or {}
+    layers_agg = layers_agg or {}
+
+    by = adata.obs[by].str.split(separator).map(frozenset)
+    na = by.isna()
+    by.loc[na] = [[]] * na.sum()
+    agg_idx = by.explode().dropna().unique()
+    agg_sum = MultiLabelBinarizer(classes=agg_idx, sparse_output=True).fit_transform(by)
+    agg_sum = agg_sum.T
+
+    def _sum(x):
+        return agg_sum @ x
+
+    def _mean(x):
+        if scipy.sparse.issparse(x) and nan_sparse:
+            mask = x.copy()
+            mask.data = np.ones_like(mask.data)
+            S = (agg_sum @ x).toarray()
+            C = (agg_sum @ mask).tocoo()
+            C.eliminate_zeros()
+            row, col, data = C.row, C.col, C.data
+            return scipy.sparse.csr_matrix(
+                (S[row, col] / data, (row, col)), shape=C.shape
+            )
+        return agg_sum.multiply(1 / agg_sum.sum(axis=1)) @ x
+
+    def _majority(x):
+        df = pd.DataFrame({"by": by, "x": x}).explode("by")
+        return pd.crosstab(df["by"], df["x"]).idxmax(axis=1).loc[agg_idx].to_numpy()
+
+    agg_method = {"sum": _sum, "mean": _mean, "majority": _majority}
+
+    X = agg_method[X_agg](adata.X) if X_agg and adata.X is not None else None
+    obs = pd.DataFrame(
+        {k: agg_method[v](adata.obs[k]) for k, v in obs_agg.items()},
+        index=agg_idx.astype(str),
+    )
+    obsm = {k: agg_method[v](adata.obsm[k]) for k, v in obsm_agg.items()}
+    layers = {k: agg_method[v](adata.layers[k]) for k, v in layers_agg.items()}
+    for c in obs:
+        if pd.api.types.is_categorical_dtype(adata.obs[c]):
+            obs[c] = pd.Categorical(obs[c], categories=adata.obs[c].cat.categories)
+    return AnnData(
+        X=X,
+        obs=obs,
+        var=adata.var,
+        obsm=obsm,
+        varm=adata.varm,
+        layers=layers,
+        uns=adata.uns,
+    )
+
+
+def aggregate_var(
+    adata: AnnData,
+    by: str,
+    X_agg: Optional[str] = "sum",
+    var_agg: Optional[Mapping[str, str]] = None,
+    varm_agg: Optional[Mapping[str, str]] = None,
+    layers_agg: Optional[Mapping[str, str]] = None,
+    separator: str = ",",
+    nan_sparse: bool = False,
+) -> AnnData:
+    r"""
+    Aggregate var in a given dataset by certain categories
+
+    Parameters
+    ----------
+    adata
+        Dataset to be aggregated
+    by
+        Specify a column in ``adata.var`` used for aggregation,
+        must be discrete.
+    X_agg
+        Aggregation function for ``adata.X``, must be one of
+        ``{"sum", "mean", ``None``}``. Setting to ``None`` discards
+        the ``adata.X`` matrix.
+    var_agg
+        Aggregation methods for ``adata.var``, indexed by var columns,
+        must be one of ``{"sum", "mean", "majority"}``, where ``"sum"``
+        and ``"mean"`` are for continuous data, and ``"majority"`` is for
+        discrete data. Fields not specified will be discarded.
+    varm_agg
+        Aggregation methods for ``adata.varm``, indexed by varm keys,
+        must be one of ``{"sum", "mean"}``. Fields not specified will be
+        discarded.
+    layers_agg
+        Aggregation methods for ``adata.layers``, indexed by layer keys,
+        must be one of ``{"sum", "mean"}``. Fields not specified will be
+        discarded.
+    separator
+        Separator between multiple values in the groupby column
+    nan_sparse
+        Whether missing entries in sparse matrix indicate nan
+
+    Returns
+    -------
+    aggregated
+        Aggregated dataset
+    """
+    var_agg = var_agg or {}
+    varm_agg = varm_agg or {}
+    layers_agg = layers_agg or {}
+
+    by = adata.var[by].str.split(separator)
+    na = by.isna()
+    by.loc[na] = [[]] * na.sum()
+    agg_idx = by.explode().dropna().unique()
+    agg_sum = MultiLabelBinarizer(classes=agg_idx, sparse_output=True).fit_transform(by)
+
+    def _sum(x):
+        return x @ agg_sum
+
+    def _mean(x):
+        if scipy.sparse.issparse(x) and nan_sparse:
+            mask = x.copy()
+            mask.data = np.ones_like(mask.data)
+            S = (x @ agg_sum).toarray()
+            C = (mask @ agg_sum).tocoo()
+            C.eliminate_zeros()
+            row, col, data = C.row, C.col, C.data
+            return scipy.sparse.csr_matrix(
+                (S[row, col] / data, (row, col)), shape=C.shape
+            )
+        return x @ agg_sum.multiply(1 / agg_sum.sum(axis=0))
+
+    def _majority(x):
+        pd.crosstab(by, x).idxmax(axis=1).loc[agg_idx].to_numpy(),
+
+    agg_method = {"sum": _sum, "mean": _mean, "majority": _majority}
+
+    X = agg_method[X_agg](adata.X) if X_agg and adata.X is not None else None
+    var = pd.DataFrame(
+        {k: agg_method[v](adata.var[k]) for k, v in var_agg.items()},
+        index=agg_idx.astype(str),
+    )
+    varm = {k: agg_method[v](adata.varm[k]) for k, v in varm_agg.items()}
+    layers = {k: agg_method[v](adata.layers[k]) for k, v in layers_agg.items()}
+    for c in var:
+        if pd.api.types.is_categorical_dtype(adata.var[c]):
+            var[c] = pd.Categorical(var[c], categories=adata.var[c].cat.categories)
+    return AnnData(
+        X=X,
+        obs=adata.obs,
+        var=var,
+        obsm=adata.obsm,
+        varm=varm,
+        layers=layers,
+        uns=adata.uns,
+    )
+
+
+def transfer_labels(
+    ref: AnnData,
+    query: AnnData,
+    field: str,
+    n_neighbors: int = 30,
+    use_rep: Optional[str] = None,
+    key_added: Optional[str] = None,
+    **kwargs,
+) -> None:
+    r"""
+    Transfer discrete labels from reference dataset to query dataset
+
+    Parameters
+    ----------
+    ref
+        Reference dataset
+    query
+        Query dataset
+    field
+        Field to be transferred in ``ref.obs`` (must be discrete)
+    n_neighbors
+        Number of nearest neighbors used for label transfer
+    use_rep
+        Data representation based on which to find nearest neighbors,
+        by default uses ``{ref, query}.X``.
+    key_added
+        New ``query.obs`` key added for the transferred labels,
+        by default the same as ``field``.
+    **kwargs
+        Additional keyword arguments are passed to
+        :class:`sklearn.neighbors.NearestNeighbors`
+
+    Note
+    ----
+    First, nearest neighbors between reference and query cells are searched and
+    weighted by Jaccard index of SNN (shared nearest neighbors). The Jaccard
+    indices are then normalized per query cell to form a mapping matrix. To
+    obtain predictions for query cells, we multiply the above mapping matrix to
+    the one-hot matrix of reference labels. The category with the highest score
+    is taken as the final prediction, while its score is interpreted as
+    transfer confidence (stored as "{key_added}_confidence" in ``query.obs``).
+    """
+    xrep = ref.obsm[use_rep] if use_rep else ref.X
+    yrep = query.obsm[use_rep] if use_rep else query.X
+    xnn = sklearn.neighbors.NearestNeighbors(n_neighbors=n_neighbors, **kwargs).fit(
+        xrep
+    )
+    ynn = sklearn.neighbors.NearestNeighbors(n_neighbors=n_neighbors, **kwargs).fit(
+        yrep
+    )
+    xx = xnn.kneighbors_graph(xrep)
+    xy = ynn.kneighbors_graph(xrep)
+    yx = xnn.kneighbors_graph(yrep)
+    yy = ynn.kneighbors_graph(yrep)
+    jaccard = (xx @ yx.T) + (xy @ yy.T)
+    jaccard.data /= 4 * n_neighbors - jaccard.data
+    normalized_jaccard = jaccard.multiply(1 / jaccard.sum(axis=0))
+    onehot = sklearn.preprocessing.OneHotEncoder()
+    xtab = onehot.fit_transform(ref.obs[[field]])
+    ytab = normalized_jaccard.T @ xtab
+    pred = pd.Series(
+        onehot.categories_[0][ytab.argmax(axis=1).A1],
+        index=query.obs_names,
+        dtype=ref.obs[field].dtype,
+    )
+    conf = pd.Series(ytab.max(axis=1).toarray().ravel(), index=query.obs_names)
+    key_added = key_added or field
+    query.obs[key_added] = pred
+    query.obs[key_added + "_confidence"] = conf
+
+
+def extract_rank_genes_groups(
+    adata: AnnData,
+    groups: Optional[List[str]] = None,
+    filter_by: str = "pvals_adj < 0.01",
+    sort_by: str = "scores",
+    ascending: str = False,
+) -> pd.DataFrame:
+    r"""
+    Extract result of :func:`scanpy.tl.rank_genes_groups` in the form of
+    marker gene data frame for specific cell groups
+
+    Parameters
+    ----------
+    adata
+        Input dataset
+    groups
+        Target groups for which markers should be extracted,
+        by default extract all groups.
+    filter_by
+        Marker filtering criteria (passed to :meth:`pandas.DataFrame.query`)
+    sort_by
+        Column used for sorting markers
+    ascending
+        Whether to sort in ascending order
+
+    Returns
+    -------
+    marker_df
+        Extracted marker data frame
+
+    Note
+    ----
+    Markers shared by multiple groups will be assign to the group
+    with highest score.
+    """
+    if "rank_genes_groups" not in adata.uns:
+        raise ValueError("Please call `sc.tl.rank_genes_groups` first!")
+    if groups is None:
+        groups = adata.uns["rank_genes_groups"][sort_by].dtype.names
+    df = pd.concat(
+        [
+            pd.DataFrame(
+                {
+                    k: np.asarray(v[g])
+                    for k, v in adata.uns["rank_genes_groups"].items()
+                    if k != "params"
+                }
+            ).assign(group=g)
+            for g in groups
+        ]
+    )
+    df["group"] = pd.Categorical(df["group"], categories=groups)
+    df = (
+        df.sort_values(sort_by, ascending=ascending)
+        .drop_duplicates(subset=["names"], keep="first")
+        .sort_values(["group", sort_by], ascending=[True, ascending])
+        .query(filter_by)
+    )
+    df = df.reset_index(drop=True)
+    return df
+
+
+def bedmap2anndata(bedmap: os.PathLike, var_col: int = 3, obs_col: int = 6) -> AnnData:
+    r"""
+    Convert bedmap result to :class:`anndata.AnnData` object
+
+    Parameters
+    ----------
+    bedmap
+        Path to bedmap result
+    var_col
+        Variable column (0-based)
+    obs_col
+        Observation column (0-based)
+
+    Returns
+    -------
+    adata
+        Converted :class:`anndata.AnnData` object
+
+    Note
+    ----
+    Similar to ``rliger::makeFeatureMatrix``,
+    but more automated and memory efficient.
+    """
+    bedmap = pd.read_table(bedmap, sep="\t", header=None, usecols=[var_col, obs_col])
+    var_names = pd.Index(sorted(set(bedmap[var_col])))
+    bedmap = bedmap.dropna()
+    var_pool = bedmap[var_col]
+    obs_pool = bedmap[obs_col].str.split(";")
+    obs_names = pd.Index(sorted(set(chain.from_iterable(obs_pool))))
+    X = scipy.sparse.lil_matrix((var_names.size, obs_names.size))  # Transposed
+    for obs, var in tqdm(
+        zip(obs_pool, var_pool), total=bedmap.shape[0], desc="bedmap2anndata"
+    ):
+        row = obs_names.get_indexer(obs)
+        col = var_names.get_loc(var)
+        X.rows[col] += row.tolist()
+        X.data[col] += [1] * row.size
+    X = X.tocsc().T  # Transpose back
+    X.sum_duplicates()
+    return AnnData(
+        X=X,
+        obs=pd.DataFrame(index=obs_names),
+        var=pd.DataFrame(index=var_names),
+        dtype=X.dtype,
+    )
+
+
+def merge_mc_cov(adata: AnnData, mc_layer: str, cov_layer: str, merge_layer: str):
+    adata.layers[merge_layer] = adata.layers[mc_layer] + 1j * adata.layers[cov_layer]
+
+
+@logged
+def estimate_balancing_weight(
+    *adatas: AnnData,
+    use_rep: str = None,
+    use_batch: Optional[str] = None,
+    resolution: float = 1.0,
+    cutoff: float = 0.5,
+    power: float = 4.0,
+    random_state: int = 0,
+    key_added: str = "balancing_weight",
+) -> None:
+    r"""
+    Estimate balancing weights in an unsupervised manner
+
+    Parameters
+    ----------
+    *adatas
+        Datasets to be balanced
+    use_rep
+        Data representation based on which to match clusters
+    use_batch
+        Estimate balancing per batch
+        (batch keys and categories must match across all datasets)
+    resolution
+        Leiden clustering resolution
+    cutoff
+        Cosine similarity cutoff
+    power
+        Cosine similarity power (for increasing contrast)
+    random_state
+        Random state used by neighbor graph construction and Leiden clustering
+    key_added
+        New ``obs`` key added for the balancing weight
+
+    Note
+    ----
+    While the joint similarity array would have a size of :math:`K^n`
+    (where :math:`K` is the average number of clusters per dataset,
+    and :math:`n` is the number of datasets), a sparse implementation
+    was used, so the scalability regarding dataset number should be good.
+    """
+    if use_batch:  # Recurse per batch
+        estimate_balancing_weight.logger.info("Splitting batches...")
+        adatas_per_batch = defaultdict(list)
+        for adata in adatas:
+            groupby = adata.obs.groupby(use_batch, dropna=False)
+            for b, idx in groupby.indices.items():
+                adata_sub = adata[idx]
+                adatas_per_batch[b].append(
+                    AnnData(obs=adata_sub.obs, obsm={use_rep: adata_sub.obsm[use_rep]})
+                )
+        if len(set(len(items) for items in adatas_per_batch.values())) != 1:
+            raise ValueError("Batches must match across datasets!")
+        for b, items in adatas_per_batch.items():
+            estimate_balancing_weight.logger.info("Processing batch %s...", b)
+            estimate_balancing_weight(
+                *items,
+                use_rep=use_rep,
+                use_batch=None,
+                resolution=resolution,
+                cutoff=cutoff,
+                power=power,
+                random_state=random_state,
+                key_added=key_added,
+            )
+        estimate_balancing_weight.logger.info("Collating batches...")
+        collates = [
+            pd.concat([item.obs[key_added] for item in items])
+            for items in zip(*adatas_per_batch.values())
+        ]
+        for adata, collate in zip(adatas, collates):
+            adata.obs[key_added] = collate.loc[adata.obs_names]
+        return
+
+    if use_rep is None:
+        raise ValueError("Missing required argument `use_rep`!")
+    adatas_ = [
+        AnnData(
+            obs=adata.obs.copy(deep=False).assign(n=1),
+            obsm={use_rep: adata.obsm[use_rep]},
+        )
+        for adata in adatas
+    ]  # Avoid unwanted updates to the input objects
+
+    estimate_balancing_weight.logger.info("Clustering cells...")
+    for adata_ in adatas_:
+        sc.pp.neighbors(
+            adata_,
+            n_pcs=adata_.obsm[use_rep].shape[1],
+            use_rep=use_rep,
+            metric="cosine",
+            random_state=random_state,
+        )
+        sc.tl.leiden(adata_, resolution=resolution, random_state=random_state)
+
+    leidens = [
+        aggregate_obs(
+            adata,
+            by="leiden",
+            X_agg=None,
+            obs_agg={"n": "sum"},
+            obsm_agg={use_rep: "mean"},
+        )
+        for adata in adatas_
+    ]
+    us = [normalize(leiden.obsm[use_rep], norm="l2") for leiden in leidens]
+    ns = [leiden.obs["n"] for leiden in leidens]
+
+    estimate_balancing_weight.logger.info("Matching clusters...")
+    cosines = []
+    for i, ui in enumerate(us):
+        for j, uj in enumerate(us[i + 1 :], start=i + 1):
+            cosine = ui @ uj.T
+            cosine[cosine < cutoff] = 0
+            cosine = COO.from_numpy(cosine)
+            cosine = np.power(cosine, power)
+            key = tuple(
+                slice(None) if k in (i, j) else np.newaxis for k in range(len(us))
+            )  # To align axes
+            cosines.append(cosine[key])
+    joint_cosine = num.prod(cosines)
+    estimate_balancing_weight.logger.info(
+        "Matching array shape = %s...", str(joint_cosine.shape)
+    )
+
+    estimate_balancing_weight.logger.info("Estimating balancing weight...")
+    for i, (adata, adata_, leiden, n) in enumerate(zip(adatas, adatas_, leidens, ns)):
+        balancing = (
+            joint_cosine.sum(
+                axis=tuple(k for k in range(joint_cosine.ndim) if k != i)
+            ).todense()
+            / n
+        )
+        balancing = pd.Series(balancing, index=leiden.obs_names)
+        balancing = balancing.loc[adata_.obs["leiden"]].to_numpy()
+        balancing_sum = balancing.sum()
+        if balancing_sum > 0:
+            balancing /= balancing_sum / balancing.size
+        else:
+            balancing[:] = 1.0
+        balancing = np.where(np.isfinite(balancing), balancing, 1.0)
+        adata.obs[key_added] = balancing
+
+
+@logged
+def estimate_alignment_support(
+    *adatas: AnnData,
+    use_rep: str = None,
+    use_batch: Optional[str] = None,
+    n_neighbors: int = 15,
+    leiden_resolution: float = 1.0,
+    random_state: int = 0,
+    cosine_cutoff: float = 0.0,
+    similarity_power: float = 2.0,
+    weight_power: float = 2.0,
+    knn_weight: float = 0.6,
+    cluster_weight: float = 0.25,
+    density_weight: float = 0.15,
+    min_weight: float = 0.05,
+    strategy: str = "soft",
+    hard_threshold: float = 0.1,
+    score_key: str = "unsupported_score",
+    weight_key: str = "unsupported_align_weight",
+    mask_key: str = "unsupported_hard_mask",
+) -> None:
+    r"""
+    Estimate per-cell support for adversarial alignment
+
+    Parameters
+    ----------
+    *adatas
+        Datasets to be compared
+    use_rep
+        Data representation based on which to evaluate support
+    use_batch
+        Estimate support per batch
+        (batch keys and categories must match across all datasets)
+    n_neighbors
+        Number of cross-modal nearest neighbors used in support estimation
+    leiden_resolution
+        Leiden clustering resolution for cluster-level support
+    random_state
+        Random state used by neighbor graph construction and Leiden clustering
+    cosine_cutoff
+        Cosine similarity cutoff below which support is ignored
+    similarity_power
+        Power applied to positive cosine similarities
+    weight_power
+        Power applied when converting support scores to soft alignment weights
+    knn_weight
+        Relative weight of the cross-modal nearest-neighbor score
+    cluster_weight
+        Relative weight of the cluster-matching score
+    density_weight
+        Relative weight of the cross-/within-modality density ratio
+    min_weight
+        Minimum soft alignment weight
+    strategy
+        One of ``{"soft", "hard"}``
+    hard_threshold
+        Support threshold used by the hard strategy
+    score_key
+        New ``obs`` key added for the combined support score
+    weight_key
+        New ``obs`` key added for the alignment weight
+    mask_key
+        New ``obs`` key added for the hard mask
+
+    Note
+    ----
+    Support is estimated in the shared latent space using three terms:
+    cross-modal nearest-neighbor similarity, cluster-level prototype matching,
+    and the ratio between cross-modal and within-modality neighborhood density.
+    The resulting support score lies in :math:`[0, 1]`.
+    """
+    if use_batch:  # Recurse per batch
+        estimate_alignment_support.logger.info("Splitting batches...")
+        adatas_per_batch = defaultdict(list)
+        for adata in adatas:
+            groupby = adata.obs.groupby(use_batch, dropna=False)
+            for b, idx in groupby.indices.items():
+                adata_sub = adata[idx]
+                adatas_per_batch[b].append(
+                    AnnData(
+                        obs=adata_sub.obs.copy(deep=False),
+                        obsm={use_rep: np.asarray(adata_sub.obsm[use_rep])},
+                    )
+                )
+        if len(set(len(items) for items in adatas_per_batch.values())) != 1:
+            raise ValueError("Batches must match across datasets!")
+        for b, items in adatas_per_batch.items():
+            estimate_alignment_support.logger.info("Processing batch %s...", b)
+            estimate_alignment_support(
+                *items,
+                use_rep=use_rep,
+                use_batch=None,
+                n_neighbors=n_neighbors,
+                leiden_resolution=leiden_resolution,
+                random_state=random_state,
+                cosine_cutoff=cosine_cutoff,
+                similarity_power=similarity_power,
+                weight_power=weight_power,
+                knn_weight=knn_weight,
+                cluster_weight=cluster_weight,
+                density_weight=density_weight,
+                min_weight=min_weight,
+                strategy=strategy,
+                hard_threshold=hard_threshold,
+                score_key=score_key,
+                weight_key=weight_key,
+                mask_key=mask_key,
+            )
+        estimate_alignment_support.logger.info("Collating batches...")
+        collates = [
+            pd.concat([item.obs[[score_key, weight_key, mask_key]] for item in items])
+            for items in zip(*adatas_per_batch.values())
+        ]
+        for adata, collate in zip(adatas, collates):
+            adata.obs[[score_key, weight_key, mask_key]] = collate.loc[adata.obs_names]
+        return
+
+    if use_rep is None:
+        raise ValueError("Missing required argument `use_rep`!")
+    if len(adatas) < 2:
+        raise ValueError("At least two datasets are required!")
+    if n_neighbors <= 0:
+        raise ValueError("`n_neighbors` must be positive!")
+    if strategy not in {"soft", "hard"}:
+        raise ValueError("`strategy` must be one of {'soft', 'hard'}!")
+
+    comp_weights = np.asarray([knn_weight, cluster_weight, density_weight], dtype=float)
+    if np.any(comp_weights < 0) or not np.isfinite(comp_weights).all():
+        raise ValueError("Component weights must be finite and non-negative!")
+    comp_weight_sum = comp_weights.sum()
+    if comp_weight_sum <= 0:
+        raise ValueError("At least one component weight must be positive!")
+    comp_weights /= comp_weight_sum
+
+    adatas_ = [
+        AnnData(
+            obs=adata.obs.copy(deep=False),
+            obsm={use_rep: np.asarray(adata.obsm[use_rep])},
+        )
+        for adata in adatas
+    ]  # Avoid unwanted updates to the input objects
+
+    estimate_alignment_support.logger.info("Normalizing representations...")
+    reps = []
+    intra_support = []
+    for adata_ in adatas_:
+        rep = np.asarray(adata_.obsm[use_rep])
+        if rep.ndim != 2:
+            raise ValueError("Input representation must be two-dimensional!")
+        rep = normalize(rep, norm="l2")
+        reps.append(rep)
+
+        if rep.shape[0] <= 1:
+            intra_support.append(np.ones(rep.shape[0], dtype=rep.dtype))
+            continue
+        k_same = min(n_neighbors + 1, rep.shape[0])
+        nn = sklearn.neighbors.NearestNeighbors(
+            n_neighbors=k_same, metric="cosine"
+        ).fit(rep)
+        distances = nn.kneighbors(rep, return_distance=True)[0][:, 1:]
+        similarities = np.clip(1 - distances, a_min=0.0, a_max=1.0)
+        intra = similarities.mean(axis=1) if similarities.size else np.ones(rep.shape[0])
+        intra_support.append(np.clip(intra, a_min=1e-8, a_max=1.0))
+
+    estimate_alignment_support.logger.info("Computing cell-level support...")
+    knn_scores = [np.zeros(rep.shape[0], dtype=rep.dtype) for rep in reps]
+    density_scores = [np.zeros(rep.shape[0], dtype=rep.dtype) for rep in reps]
+    pair_counts = np.zeros(len(reps), dtype=int)
+    for i, rep_i in enumerate(reps):
+        for j, rep_j in enumerate(reps):
+            if i == j:
+                continue
+            k_cross = min(n_neighbors, rep_j.shape[0])
+            if k_cross <= 0:
+                raise ValueError("Datasets must contain at least one cell!")
+            nn = sklearn.neighbors.NearestNeighbors(
+                n_neighbors=k_cross, metric="cosine"
+            ).fit(rep_j)
+            distances = nn.kneighbors(rep_i, return_distance=True)[0]
+            similarities = np.clip(1 - distances, a_min=0.0, a_max=1.0)
+            similarities[similarities < cosine_cutoff] = 0.0
+            similarities = np.power(similarities, similarity_power)
+            cross_support = similarities.mean(axis=1)
+            knn_scores[i] += cross_support
+            density_scores[i] += np.clip(
+                cross_support / intra_support[i], a_min=0.0, a_max=1.0
+            )
+            pair_counts[i] += 1
+    knn_scores = [score / max(pair_counts[i], 1) for i, score in enumerate(knn_scores)]
+    density_scores = [
+        score / max(pair_counts[i], 1) for i, score in enumerate(density_scores)
+    ]
+
+    estimate_alignment_support.logger.info("Computing cluster-level support...")
+    cluster_scores = [np.zeros(rep.shape[0], dtype=rep.dtype) for rep in reps]
+    cluster_pair_counts = np.zeros(len(reps), dtype=int)
+    leidens = []
+    centroids = []
+    centroid_names = []
+    for adata_ in adatas_:
+        if adata_.shape[0] <= 1:
+            adata_.obs["leiden"] = pd.Categorical(np.repeat("0", adata_.shape[0]))
+        else:
+            sc.pp.neighbors(
+                adata_,
+                n_neighbors=min(max(n_neighbors, 2), max(adata_.shape[0] - 1, 1)),
+                n_pcs=adata_.obsm[use_rep].shape[1],
+                use_rep=use_rep,
+                metric="cosine",
+                random_state=random_state,
+            )
+            sc.tl.leiden(adata_, resolution=leiden_resolution, random_state=random_state)
+        leiden = aggregate_obs(
+            adata_,
+            by="leiden",
+            X_agg=None,
+            obs_agg={"leiden": "majority"},
+            obsm_agg={use_rep: "mean"},
+        )
+        leidens.append(adata_.obs["leiden"])
+        centroids.append(normalize(leiden.obsm[use_rep], norm="l2"))
+        centroid_names.append(leiden.obs_names.astype(str))
+
+    for i, centroid_i in enumerate(centroids):
+        for j, centroid_j in enumerate(centroids):
+            if i == j:
+                continue
+            cosine = centroid_i @ centroid_j.T
+            cosine = np.clip(cosine, a_min=0.0, a_max=1.0)
+            cosine[cosine < cosine_cutoff] = 0.0
+            cosine = np.power(cosine, similarity_power)
+            best = cosine.max(axis=1) if cosine.size else np.zeros(centroid_i.shape[0])
+            best = pd.Series(best, index=centroid_names[i])
+            cluster_scores[i] += best.loc[leidens[i].astype(str)].to_numpy()
+            cluster_pair_counts[i] += 1
+    cluster_scores = [
+        score / max(cluster_pair_counts[i], 1)
+        for i, score in enumerate(cluster_scores)
+    ]
+
+    estimate_alignment_support.logger.info("Combining support scores...")
+    for adata, knn_score, cluster_score, density_score in zip(
+        adatas, knn_scores, cluster_scores, density_scores
+    ):
+        support = (
+            comp_weights[0] * knn_score
+            + comp_weights[1] * cluster_score
+            + comp_weights[2] * density_score
+        )
+        support = np.clip(support, a_min=0.0, a_max=1.0)
+        support = np.where(np.isfinite(support), support, 0.0)
+        hard_mask = support >= hard_threshold
+        if strategy == "hard":
+            weights = hard_mask.astype(np.float32)
+        else:
+            weights = min_weight + (1 - min_weight) * np.power(support, weight_power)
+        weights = np.where(np.isfinite(weights), weights, min_weight)
+        adata.obs[score_key] = support
+        adata.obs[weight_key] = weights
+        adata.obs[mask_key] = hard_mask
+
+
+@logged
+def get_metacells(
+    *adatas: AnnData,
+    use_rep: str = None,
+    n_meta: int = None,
+    common: bool = True,
+    seed: int = 0,
+    agg_kws: Optional[List[Kws]] = None,
+) -> List[AnnData]:
+    r"""
+    Aggregate datasets into metacells
+
+    Parameters
+    ----------
+    *adatas
+        Datasets to be correlated
+    use_rep
+        Data representation based on which to cluster meta-cells
+    n_meta
+        Number of metacells to use
+    common
+        Whether to return only metacells common to all datasets
+    seed
+        Random seed for k-Means clustering
+    agg_kws
+        Keyword arguments per dataset passed to :func:`aggregate_obs`
+
+    Returns
+    -------
+    adatas
+        A list of AnnData objects containing the metacells
+
+    Note
+    ----
+    When a single dataset is provided, the metacells are clustered
+    with the dataset itself.
+    When multiple datasets are provided, the metacells are clustered
+    jointly with all datasets.
+    """
+    if use_rep is None:
+        raise ValueError("Missing required argument `use_rep`!")
+    if n_meta is None:
+        raise ValueError("Missing required argument `n_meta`!")
+    adatas = [
+        AnnData(
+            X=adata.X,
+            obs=adata.obs.set_index(adata.obs_names + f"-{i}"),
+            var=adata.var,
+            obsm=adata.obsm,
+            varm=adata.varm,
+            layers=adata.layers,
+            uns=adata.uns,
+            dtype=None if adata.X is None else adata.X.dtype,
+        )
+        for i, adata in enumerate(adatas)
+    ]  # Avoid unwanted updates to the input objects
+
+    get_metacells.logger.info("Clustering metacells...")
+    combined = ad.concat(adatas)
+    try:
+        import faiss
+
+        kmeans = faiss.Kmeans(
+            combined.obsm[use_rep].shape[1], n_meta, gpu=False, seed=seed
+        )
+        kmeans.train(combined.obsm[use_rep])
+        _, combined.obs["metacell"] = kmeans.index.search(combined.obsm[use_rep], 1)
+    except ImportError:
+        get_metacells.logger.warning(
+            "`faiss` is not installed, using `sklearn` instead... "
+            "This might be slow with a large number of cells. "
+            "Consider installing `faiss` following the guide from "
+            "https://github.com/facebookresearch/faiss/blob/main/INSTALL.md"
+        )
+        kmeans = sklearn.cluster.KMeans(n_clusters=n_meta, random_state=seed)
+        combined.obs["metacell"] = kmeans.fit_predict(combined.obsm[use_rep])
+    combined.obs["metacell"] = combined.obs["metacell"].astype(str)
+    for adata in adatas:
+        adata.obs["metacell"] = combined[adata.obs_names].obs["metacell"]
+
+    get_metacells.logger.info("Aggregating metacells...")
+    agg_kws = agg_kws or [{}] * len(adatas)
+    if not len(agg_kws) == len(adatas):
+        raise ValueError("Length of `agg_kws` must match the number of datasets!")
+    adatas = [
+        aggregate_obs(adata, "metacell", **kws) for adata, kws in zip(adatas, agg_kws)
+    ]
+    if common:
+        common_metacells = list(
+            set.intersection(*(set(adata.obs_names) for adata in adatas))
+        )
+        if len(common_metacells) == 0:
+            raise RuntimeError("No common metacells found!")
+        return [adata[common_metacells].copy() for adata in adatas]
+    return adatas
+
+
+def _metacell_corr(
+    *adatas: AnnData,
+    skeleton: nx.Graph = None,
+    method: str = "spr",
+    prep_fns: Optional[List[Optional[Callable[[AnnData], None]]]] = None,
+) -> nx.Graph:
+    if skeleton is None:
+        raise ValueError("Missing required argument `skeleton`!")
+    if set.intersection(*(set(adata.var_names) for adata in adatas)):
+        raise ValueError("Overlapping features are currently not supported!")
+    prep_fns = prep_fns or [None] * len(adatas)
+    if not len(prep_fns) == len(adatas):
+        raise ValueError("Length of `prep_fns` must match the number of datasets!")
+    for adata, prep_fn in zip(adatas, prep_fns):
+        if prep_fn:
+            prep_fn(adata)
+    for adata in adatas:
+        adata.X = num.densify(adata.X)
+    adata = ad.concat(adatas, axis=1)
+    edgelist = nx.to_pandas_edgelist(skeleton)
+    source = adata.var_names.get_indexer(edgelist["source"])
+    target = adata.var_names.get_indexer(edgelist["target"])
+    X = adata.X.T
+    if method == "spr":
+        X = scipy.stats.rankdata(X, axis=1, nan_policy="omit")
+    elif method != "pcc":
+        raise ValueError(f"Unrecognized method: {method}!")
+    mean = np.nanmean(X, axis=1)
+    meansq = np.nanmean(np.square(X), axis=1)
+    std = np.sqrt(meansq - np.square(mean))
+    std[std == 0] = np.nan
+    edgelist["corr"] = np.array(
+        [
+            (np.nanmean(X[s] * X[t]) - mean[s] * mean[t]) / (std[s] * std[t])
+            for s, t in zip(source, target)
+        ]
+    )
+    return nx.from_pandas_edgelist(
+        edgelist, edge_attr=True, create_using=type(skeleton)
+    )
+
+
+@logged
+def metacell_corr(
+    *adatas: AnnData,
+    skeleton: nx.Graph = None,
+    method: str = "spr",
+    agg_fns: Optional[List[str]] = None,
+    nan_sparse: Optional[List[bool]] = None,
+    prep_fns: Optional[List[Optional[Callable[[AnnData], None]]]] = None,
+    **kwargs,
+) -> nx.Graph:
+    r"""
+    Metacell based correlation
+
+    Parameters
+    ----------
+    *adatas
+        Datasets to be correlated
+    skeleton
+        Skeleton graph determining which pair of features to correlate
+    method
+        Correlation method, must be one of {"pcc", "spr"}
+    agg_fns
+        Aggregation functions used to obtain metacells for each dataset,
+        must be one of {"sum", "mean"}
+    prep_fns
+        Preprocessing functions to be applied to metacells for each dataset,
+        ``None`` indicates no preprocessing
+    **kwargs
+        Additional keyword arguments are passed to :func:`get_metacells`
+
+    Returns
+    -------
+    corr
+        A skeleton-based graph containing correlation
+        as edge attribute "corr"
+
+    Note
+    ----
+    All aggregation, preprocessing and correlation apply to ``adata.X``.
+    """
+    agg_kws = [{} for _ in adatas]
+    for k, fn in zip(agg_kws, agg_fns or []):
+        k.update(X_agg=fn)
+    for k, nan in zip(agg_kws, nan_sparse or []):
+        k.update(nan_sparse=nan)
+    adatas = get_metacells(*adatas, **kwargs, agg_kws=agg_kws)
+    metacell_corr.logger.info(
+        "Computing correlation on %d common metacells...", adatas[0].shape[0]
+    )
+    return _metacell_corr(*adatas, skeleton=skeleton, method=method, prep_fns=prep_fns)
+
+
+def _metacell_regr(
+    *adatas: AnnData, skeleton: nx.DiGraph = None, model: str = "Lasso", **kwargs
+) -> nx.DiGraph:
+    if skeleton is None:
+        raise ValueError("Missing required argument `skeleton`!")
+    for adata in adatas:
+        sc.pp.normalize_total(adata)
+        sc.pp.log1p(adata)
+    if set.intersection(*(set(adata.var_names) for adata in adatas)):
+        raise ValueError("Overlapping features are currently not supported!")
+    adata = ad.concat(adatas, axis=1)
+
+    targets = [node for node, in_degree in skeleton.in_degree() if in_degree]
+    biadj = (
+        biadjacency_matrix(skeleton, adata.var_names, targets, weight=None)
+        .astype(bool)
+        .T.tocsr()
+    )
+    X = num.densify(adata.X)
+    Y = num.densify(adata[:, targets].X.T)
+    coef = []
+    model = getattr(sklearn.linear_model, model)
+    for target, y, mask in tqdm(
+        zip(targets, Y, biadj), total=len(targets), desc="metacell_regr"
+    ):
+        X_ = X[:, mask.indices]
+        lm = model(**kwargs).fit(X_, y)
+        coef.append(
+            pd.DataFrame(
+                {
+                    "source": adata.var_names[mask.indices],
+                    "target": target,
+                    "regr": lm.coef_,
+                }
+            )
+        )
+    coef = pd.concat(coef)
+    return nx.from_pandas_edgelist(coef, edge_attr=True, create_using=type(skeleton))
+
+
+@logged
+def metacell_regr(
+    *adatas: AnnData,
+    use_rep: str = None,
+    n_meta: int = None,
+    skeleton: nx.DiGraph = None,
+    model: str = "Lasso",
+    **kwargs,
+) -> nx.DiGraph:
+    r"""
+    Metacell-based regression
+
+    Parameters
+    ----------
+    *adatas
+        Datasets to be correlated, where ``.X`` are raw counts
+        (indexed by modality name)
+    use_rep
+        Data representation based on which to cluster meta-cells
+    n_meta
+        Number of metacells to use
+    skeleton
+        Skeleton graph determining which pair of features to correlate
+    model
+        Regression model (should be a class name under
+        :mod:`sklearn.linear_model`)
+    **kwargs
+        Additional keyword arguments are passed to the regression model
+
+    Returns
+    -------
+    regr
+        A skeleton-based graph containing regression weights
+        as edge attribute "regr"
+    """
+    for adata in adatas:
+        if not num.all_counts(adata.X):
+            raise ValueError("``.X`` must contain raw counts!")
+    adatas = get_metacells(*adatas, use_rep=use_rep, n_meta=n_meta, common=True)
+    metacell_regr.logger.info(
+        "Computing regression on %d common metacells...", adatas[0].shape[0]
+    )
+    return _metacell_regr(*adatas, skeleton=skeleton, model=model, **kwargs)

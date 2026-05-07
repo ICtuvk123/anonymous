@@ -1,0 +1,17 @@
+version: 2
+# Optional ReadTheDocs build for SAPG documentation.
+# Local training and evaluation do not depend on this file.
+build:
+  os: ubuntu-20.04
+  tools:
+    python: "3.10"
+  apt_packages:
+    - pandoc
+sphinx:
+  configuration: docs/conf.py
+python:
+  install:
+  - method: pip
+    path: .
+    extra_requirements:
+    - doc
